@@ -186,8 +186,10 @@ jobs:
           # 途中で抜けても認証情報を残さない
           trap 'rm -f apkeep.ini' EXIT
           mkdir -p out/check
+          # secret 登録時に先頭へ BOM が混ざることがある（Windows PowerShell 経由）ので落とす
+          bom=$'\xEF\xBB\xBF'
           ( umask 077; printf '[google]\nemail = %s\naas_token = %s\n' \
-              "$GOOGLE_EMAIL" "$AAS_TOKEN" > apkeep.ini )
+              "${GOOGLE_EMAIL#"$bom"}" "${AAS_TOKEN#"$bom"}" > apkeep.ini )
 
           # stdin を閉じる: 認証情報が読めなかった場合の対話プロンプトでハングさせない
           # apkeep は一部の失敗を "Skipping..." と出しつつ exit 0 で終えるため、
@@ -350,8 +352,10 @@ jobs:
           # 判定に使った base APK はもう使わないので、ランナーのディスクを空ける
           rm -rf out/check
           mkdir -p out/full
+          # secret 登録時に先頭へ BOM が混ざることがある（Windows PowerShell 経由）ので落とす
+          bom=$'\xEF\xBB\xBF'
           ( umask 077; printf '[google]\nemail = %s\naas_token = %s\n' \
-              "$GOOGLE_EMAIL" "$AAS_TOKEN" > apkeep.ini )
+              "${GOOGLE_EMAIL#"$bom"}" "${AAS_TOKEN#"$bom"}" > apkeep.ini )
 
           tools/apkeep \
             -a "$PACKAGE" \
@@ -477,21 +481,29 @@ jobs:
           "$ZIPALIGN" -p -f 4 dist/merged.apk dist/aligned.apk
 
           if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
-            # 貼り付けミスに強くするため、base64 の改行・空白は落としてから復号する
+            # Windows PowerShell から gh へ値をパイプすると、コンソールが UTF-8 の
+            # ときに先頭へ BOM (EF BB BF) が入ることがある。BOM は空白ではないので
+            # 素直に使うと base64 もパスワードも壊れる。ここで確実に取り除く。
+            bom=$'\xEF\xBB\xBF'
+            KS_PASS="${SIGNING_KS_PASS#"$bom"}"
+            KEY_PASS="${SIGNING_KEY_PASS:-$KS_PASS}"
+            KEY_PASS="${KEY_PASS#"$bom"}"
+            KEY_ALIAS="${SIGNING_KEY_ALIAS:-}"
+            KEY_ALIAS="${KEY_ALIAS#"$bom"}"
+            export KS_PASS KEY_PASS
+
+            # base64 として妥当な文字だけ残す（BOM・改行・貼り付け時の空白を除去）
             # set -e で即死させず、失敗を自分で判定して分かりやすいエラーにする
             decode_rc=0
-            ( umask 077; printf '%s' "$SIGNING_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > keystore.jks ) || decode_rc=$?
+            ( umask 077; printf '%s' "$SIGNING_KEYSTORE_B64" | tr -dc 'A-Za-z0-9+/=' | base64 -d > keystore.jks ) || decode_rc=$?
             if [ "$decode_rc" -ne 0 ] || [ ! -s keystore.jks ]; then
               echo "::error::SIGNING_KEYSTORE_B64 を復号できませんでした（base64 が壊れている / 途中で切れている）。scripts/setup-signing-key.bat で登録し直してください。"
               exit 1
             fi
-            KS_PASS="$SIGNING_KS_PASS"
-            KEY_PASS="${SIGNING_KEY_PASS:-$KS_PASS}"
-            export KS_PASS KEY_PASS
 
             args=( --ks keystore.jks --ks-pass env:KS_PASS --key-pass env:KEY_PASS )
-            if [ -n "${SIGNING_KEY_ALIAS:-}" ]; then
-              args+=( --ks-key-alias "$SIGNING_KEY_ALIAS" )
+            if [ -n "$KEY_ALIAS" ]; then
+              args+=( --ks-key-alias "$KEY_ALIAS" )
             fi
 
             # keystore 形式は無指定なら JDK 既定（17 では PKCS12）になる。

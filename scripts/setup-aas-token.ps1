@@ -32,6 +32,52 @@ function Clean-Input {
     return $Value.Trim().Trim('"').Trim("'").Trim()
 }
 
+# gh へ値を渡すとき、PowerShell のパイプ (`$value | gh ...`) は使わない。
+# コンソールが UTF-8 (chcp 65001) のとき、Windows PowerShell が子プロセスの標準入力を
+# [Console]::InputEncoding（BOM 付き UTF-8）で開くため、値の先頭に BOM (EF BB BF) が
+# 混入する。secret が壊れても CI 側で初めて発覚する（base64 が復号できない、
+# パスワードが一致しない）ので、ここで確実に BOM 無しにしてから書き込む。
+function Set-GhSecret {
+    param([string]$GhPath, [string]$Name, [string]$Value, [string]$TargetRepo)
+
+    $prevInputEncoding = $null
+    try {
+        $prevInputEncoding = [Console]::InputEncoding
+        [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+    } catch {
+        # コンソールが無い環境では変更できない。その場合は下でバイト列を直接書く。
+        $prevInputEncoding = $null
+    }
+
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $GhPath
+        # 値は引数に載せない（プロセス一覧から見えてしまうため）
+        $psi.Arguments = "secret set $Name --repo $TargetRepo"
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+
+        # 末尾に改行は付けない（gh は末尾の改行を落とすが、余計なものは渡さない）
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Value)
+        $stream = $proc.StandardInput.BaseStream
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+        $proc.StandardInput.Close()
+
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stderr = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        return [pscustomobject]@{ Code = $proc.ExitCode; Text = ($stdout + $stderr) }
+    } finally {
+        if ($prevInputEncoding) {
+            try { [Console]::InputEncoding = $prevInputEncoding } catch { }
+        }
+    }
+}
+
 Write-Host ''
 Write-Host '==========================================================' -ForegroundColor White
 Write-Host '  LINE APK Release - AAS トークン セットアップ' -ForegroundColor White
@@ -175,11 +221,13 @@ if ($null -eq $gh) {
         $ErrorActionPreference = $prevEap
         Write-Note 'gh が未認証です。先に `gh auth login` を実行してください。手動登録に切り替えます。'
     } else {
-        # 値は標準入力で渡す（コマンドライン引数に載せない）
-        $email | & gh secret set GOOGLE_EMAIL --repo $Repo
-        $c1 = $LASTEXITCODE
-        $aas | & gh secret set AAS_TOKEN --repo $Repo
-        $c2 = $LASTEXITCODE
+        # 値は標準入力で渡す（コマンドライン引数に載せない / BOM も付けない）
+        $r1 = Set-GhSecret -GhPath $gh.Source -Name 'GOOGLE_EMAIL' -Value $email -TargetRepo $Repo
+        $c1 = $r1.Code
+        if ($c1 -ne 0) { Write-Note "GOOGLE_EMAIL: $(($r1.Text).Trim())" }
+        $r2 = Set-GhSecret -GhPath $gh.Source -Name 'AAS_TOKEN' -Value $aas -TargetRepo $Repo
+        $c2 = $r2.Code
+        if ($c2 -ne 0) { Write-Note "AAS_TOKEN: $(($r2.Text).Trim())" }
         $ErrorActionPreference = $prevEap
 
         if ($c1 -eq 0 -and $c2 -eq 0) {

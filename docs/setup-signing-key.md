@@ -117,6 +117,23 @@ apksigner verify --print-certs LINE_15.9.0.apk
 gh workflow run line-apk-release.yml --repo Fuku856/LINE_apk -f force=true
 ```
 
+## BOM について（`base64: invalid input` で失敗した場合）
+
+Windows PowerShell からパイプ（`$value | gh secret set ...`）で値を渡すと、コンソールの文字コードが UTF-8（`chcp 65001`）のときに **値の先頭へ BOM (`EF BB BF`) が入ります**。子プロセスの標準入力が `[Console]::InputEncoding`（BOM 付き UTF-8）で開かれるためです。
+
+BOM が付くと次のようになります。
+
+- `SIGNING_KEYSTORE_B64` → BOM は空白でも base64 の文字でもないため、`base64 -d` が `invalid input` で失敗
+- `SIGNING_KS_PASS` / `SIGNING_KEY_PASS` → パスワード不一致で署名に失敗
+- `SIGNING_KEY_ALIAS` → エイリアスが見つからず署名に失敗
+
+secret はログ上 `***` に伏せられるため、値を見ても気付けません。現在は両側で対策済みです。
+
+- **ワークフロー**: 4 つの値から先頭の BOM を取り除き、base64 は `A-Za-z0-9+/=` 以外を捨ててから復号します。**すでに BOM 付きで登録済みの secret でも、ワークフローを更新するだけでそのまま動きます。**
+- **スクリプト**: `gh` の標準入力へ BOM 無し UTF-8 のバイト列を直接書き込みます（パイプを使いません）。登録し直せば secret 自体もきれいになります。
+
+`scripts\setup-aas-token.ps1`（`GOOGLE_EMAIL` / `AAS_TOKEN`）も同じ対策を入れてあります。
+
 ## 鍵を差し替えたいとき
 
 `scripts\setup-signing-key.bat` をもう一度実行して別のキーストアを登録すれば、secret が上書きされます。ただし**署名が変わるため、既にインストールした APK には上書き更新できなくなります**（端末側でアンインストールが必要）。
@@ -126,7 +143,7 @@ gh workflow run line-apk-release.yml --repo Fuku856/LINE_apk -f force=true
 | 症状 | 原因と対処 |
 | --- | --- |
 | Preflight で `'SIGNING_KEYSTORE_B64' はありますが 'SIGNING_KS_PASS' が未設定です` | 4 つ揃っていません。スクリプトを再実行して全部登録し直してください |
-| `SIGNING_KEYSTORE_B64 を復号できませんでした` | base64 が途中で切れています。ブラウザ経由の貼り付けで失敗しやすいので、`gh secret set ... < keystore.b64` かスクリプトでの登録を使ってください |
+| `base64: invalid input` / `SIGNING_KEYSTORE_B64 を復号できませんでした` | 値の先頭に BOM が混ざっているか、base64 が途中で切れています。BOM はワークフロー側で除去するようになったので、ワークフローを最新にして再実行してください（下の「BOM について」参照）。切れている場合は `gh secret set ... < keystore.b64` かスクリプトで登録し直してください |
 | `自前の鍵での署名に失敗しました` | パスワードかエイリアスの誤り。`keytool -list -v -keystore <file>` で開けるか、エイリアス名が一致しているかを確認してください |
 | `SIGNING_KEY_ALIAS が未設定です` の警告 | 鍵が 1 本だけなら動きますが、複数入っている keystore では失敗します。エイリアスを登録してください |
 | スクリプトが `keytool が見つかりません` と言う | 新規作成には JDK が必要です（[Adoptium](https://adoptium.net/) の JDK 17 か Android Studio）。既存のキーストアなら検証をスキップして登録だけ行えます |

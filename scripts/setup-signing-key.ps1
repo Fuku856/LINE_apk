@@ -92,6 +92,52 @@ function Invoke-Keytool {
     return [pscustomobject]@{ Text = ($out | Out-String); Code = $code }
 }
 
+# gh へ値を渡すとき、PowerShell のパイプ (`$value | gh ...`) は使わない。
+# コンソールが UTF-8 (chcp 65001) のとき、Windows PowerShell が子プロセスの標準入力を
+# [Console]::InputEncoding（BOM 付き UTF-8）で開くため、値の先頭に BOM (EF BB BF) が
+# 混入する。secret が壊れても CI 側で初めて発覚する（base64 が復号できない、
+# パスワードが一致しない）ので、ここで確実に BOM 無しにしてから書き込む。
+function Set-GhSecret {
+    param([string]$GhPath, [string]$Name, [string]$Value, [string]$TargetRepo)
+
+    $prevInputEncoding = $null
+    try {
+        $prevInputEncoding = [Console]::InputEncoding
+        [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
+    } catch {
+        # コンソールが無い環境では変更できない。その場合は下でバイト列を直接書く。
+        $prevInputEncoding = $null
+    }
+
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $GhPath
+        # 値は引数に載せない（プロセス一覧から見えてしまうため）
+        $psi.Arguments = "secret set $Name --repo $TargetRepo"
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+
+        # 末尾に改行は付けない（gh は末尾の改行を落とすが、余計なものは渡さない）
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($Value)
+        $stream = $proc.StandardInput.BaseStream
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+        $proc.StandardInput.Close()
+
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stderr = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        return [pscustomobject]@{ Code = $proc.ExitCode; Text = ($stdout + $stderr) }
+    } finally {
+        if ($prevInputEncoding) {
+            try { [Console]::InputEncoding = $prevInputEncoding } catch { }
+        }
+    }
+}
+
 function Show-OpenFileDialog {
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
@@ -350,12 +396,18 @@ if ($null -eq $gh) {
         $ErrorActionPreference = $prevEap
         Write-Note 'gh が未認証です。先に gh auth login を実行してください。手動登録に切り替えます。'
     } else {
-        # 値は標準入力で渡す（コマンドライン引数に載せない）
+        # 値は標準入力で渡す（コマンドライン引数に載せない / BOM も付けない）
         $codes = [ordered]@{}
-        $b64       | & gh secret set SIGNING_KEYSTORE_B64 --repo $Repo; $codes['SIGNING_KEYSTORE_B64'] = $LASTEXITCODE
-        $storePass | & gh secret set SIGNING_KS_PASS      --repo $Repo; $codes['SIGNING_KS_PASS']      = $LASTEXITCODE
-        $keyPass   | & gh secret set SIGNING_KEY_PASS     --repo $Repo; $codes['SIGNING_KEY_PASS']     = $LASTEXITCODE
-        $KeyAlias  | & gh secret set SIGNING_KEY_ALIAS    --repo $Repo; $codes['SIGNING_KEY_ALIAS']    = $LASTEXITCODE
+        foreach ($item in @(
+            @{ Name = 'SIGNING_KEYSTORE_B64'; Value = $b64 },
+            @{ Name = 'SIGNING_KS_PASS';      Value = $storePass },
+            @{ Name = 'SIGNING_KEY_PASS';     Value = $keyPass },
+            @{ Name = 'SIGNING_KEY_ALIAS';    Value = $KeyAlias }
+        )) {
+            $r = Set-GhSecret -GhPath $gh.Source -Name $item.Name -Value $item.Value -TargetRepo $Repo
+            $codes[$item.Name] = $r.Code
+            if ($r.Code -ne 0) { Write-Note "$($item.Name): $(($r.Text).Trim())" }
+        }
         $ErrorActionPreference = $prevEap
 
         $failed = @($codes.GetEnumerator() | Where-Object { $_.Value -ne 0 })
