@@ -130,7 +130,14 @@ jobs:
         run: |
           set -euo pipefail
           tools/apkeep --version
-          java -jar tools/APKEditor.jar -version
+          # APKEditor は -version を正規のサブコマンドとして扱わず、バナーだけ出して
+          # exit 2 で終わる。疎通確認が目的なので終了コードではなく出力で判定する。
+          apkeditor_ver="$(java -jar tools/APKEditor.jar -version 2>&1 | head -n 5 || true)"
+          echo "$apkeditor_ver"
+          case "$apkeditor_ver" in
+            *APKEditor*) ;;
+            *) echo "::error::APKEditor.jar を実行できません（ダウンロード破損 or Java 不整合）"; exit 1 ;;
+          esac
 
       # ------------------------------------------------------------------
       # 3. Google Play から最新版を取得
