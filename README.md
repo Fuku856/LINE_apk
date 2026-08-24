@@ -1,8 +1,8 @@
 # LINE_apk
 
-Google Play 上の **LINE for Android**（`jp.naver.line.android`）を 1 日 1 回チェックし、新しいバージョンが出ていたら APK を自動で GitHub Release に公開するリポジトリです。
+Google Play 上の **LINE**（`jp.naver.line.android`）を 1日1回チェックし、新しいバージョンが出ていたら APK を自動で GitHub Release に公開するリポジトリです。
 
-取得した APK は [NPatch](https://github.com/Xposed-Modules-Repo) などでローカルにパッチを当てて使うことを想定しているため、分割 APK ではなく **単一の APK にマージした状態**で配布します。
+取得した APK は分割 APK ではなく **単一の APK にマージした状態**です。
 
 > [!WARNING]
 > LINE の APK を再配布する行為は、Google Play 利用規約および LY Corporation のソフトウェア利用条件に抵触する可能性があります。**このリポジトリは private にしておくことを強く推奨します**（private でも Release アセットのダウンロードは問題なく動作します）。
