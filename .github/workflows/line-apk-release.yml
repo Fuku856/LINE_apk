@@ -140,40 +140,87 @@ jobs:
           esac
 
       # ------------------------------------------------------------------
-      # 3. Google Play から最新版を取得
+      # 3. Google Play から base APK のみを取得（バージョン確認用）
       #    Play は旧バージョンを配布しないので、取得できるのは常に最新版のみ。
+      #    版の判定に必要なのは base APK の manifest だけなので、日次のチェックでは
+      #    split_apk=0（apkeep の既定）で base 1 本に絞る。分割 APK 一式と追加
+      #    ファイルは、新バージョンだった日にステップ 6 で改めて取得する。
       #    secret は env 経由で受け取り、argv には載せず ini 経由で渡す。
       # ------------------------------------------------------------------
-      - name: Download latest APK from Google Play
+      - name: Download base APK for version check
         env:
           GOOGLE_EMAIL: ${{ secrets.GOOGLE_EMAIL }}
           AAS_TOKEN: ${{ secrets.AAS_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p out
+          # 途中で抜けても認証情報を残さない
+          trap 'rm -f apkeep.ini' EXIT
+          mkdir -p out/check
           ( umask 077; printf '[google]\nemail = %s\naas_token = %s\n' \
               "$GOOGLE_EMAIL" "$AAS_TOKEN" > apkeep.ini )
 
           # stdin を閉じる: 認証情報が読めなかった場合の対話プロンプトでハングさせない
+          # apkeep は一部の失敗を "Skipping..." と出しつつ exit 0 で終えるため、
+          # 終了コードは参考情報として拾い、最終判断は成果物の有無で行う
+          set +e
+          tools/apkeep \
+            -a "$PACKAGE" \
+            -d google-play \
+            -i apkeep.ini \
+            --accept-tos \
+            -o "split_apk=0,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
+            out/check < /dev/null
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || echo "::warning::base APK の取得で apkeep が exit $rc を返しました"
+
+          check_apk=""
+          for cand in "out/check/$PACKAGE.apk" "out/check/$PACKAGE/$PACKAGE.apk"; do
+            if [ -f "$cand" ]; then
+              check_apk="$cand"
+              break
+            fi
+          done
+          if [ -z "$check_apk" ]; then
+            # sed -n 1p は head と違い入力を最後まで読むので SIGPIPE を起こさない
+            check_apk="$(find out/check -type f -name '*.apk' | sort | sed -n 1p)"
+          fi
+
+          if [ -n "$check_apk" ]; then
+            echo "CHECK_APK=$check_apk" >> "$GITHUB_ENV"
+            echo "--- downloaded files ---"
+            find out/check -type f -printf '%10s  %p\n' | sort -k2
+            exit 0
+          fi
+
+          # base 単体を取得できない日は、従来どおりのフル取得に切り替えて処理を続ける。
+          # 軽量化は効かないが、リリース自体は止めない。
+          echo "::warning::base APK のみの取得に失敗しました。分割 APK 一式の取得にフォールバックします。"
+          rm -rf out/check
+          mkdir -p out/full
           tools/apkeep \
             -a "$PACKAGE" \
             -d google-play \
             -i apkeep.ini \
             --accept-tos \
             -o "split_apk=1,include_additional_files=1,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
-            out < /dev/null
+            out/full < /dev/null
 
-          rm -f apkeep.ini
-
-          # apkeep は一部の失敗を "Skipping..." と出しつつ exit 0 で終えるため、
-          # 成果物の存在は必ず自前で検証する
-          if [ -f "out/$PACKAGE/$PACKAGE.apk" ]; then
-            echo "HAS_SPLITS=true" >> "$GITHUB_ENV"
-            echo "BASE_APK=out/$PACKAGE/$PACKAGE.apk" >> "$GITHUB_ENV"
-            echo "SPLIT_DIR=out/$PACKAGE" >> "$GITHUB_ENV"
-          elif [ -f "out/$PACKAGE.apk" ]; then
-            echo "HAS_SPLITS=false" >> "$GITHUB_ENV"
-            echo "BASE_APK=out/$PACKAGE.apk" >> "$GITHUB_ENV"
+          if [ -f "out/full/$PACKAGE/$PACKAGE.apk" ]; then
+            {
+              echo "FULL_DOWNLOADED=true"
+              echo "HAS_SPLITS=true"
+              echo "BASE_APK=out/full/$PACKAGE/$PACKAGE.apk"
+              echo "SPLIT_DIR=out/full/$PACKAGE"
+              echo "CHECK_APK=out/full/$PACKAGE/$PACKAGE.apk"
+            } >> "$GITHUB_ENV"
+          elif [ -f "out/full/$PACKAGE.apk" ]; then
+            {
+              echo "FULL_DOWNLOADED=true"
+              echo "HAS_SPLITS=false"
+              echo "BASE_APK=out/full/$PACKAGE.apk"
+              echo "CHECK_APK=out/full/$PACKAGE.apk"
+            } >> "$GITHUB_ENV"
           else
             echo "::error::apkeep が APK を出力しませんでした（AAS トークンの失効、ToS 未同意などを確認してください）"
             ls -laR out || true
@@ -181,19 +228,19 @@ jobs:
           fi
 
           echo "--- downloaded files ---"
-          find out -type f -printf '%10s  %p\n' | sort -k2
+          find out/full -type f -printf '%10s  %p\n' | sort -k2
 
       # ------------------------------------------------------------------
       # 4. バージョン検出
-      #    Play には「DL 前に最新バージョンを知る」手段が無いため、
-      #    毎日ダウンロードしてから既存リリースと突き合わせる。
+      #    Play には「DL 前に最新バージョンを知る」手段が無いため、base APK の
+      #    manifest から版を読み、既存リリースと突き合わせる。
       # ------------------------------------------------------------------
       - name: Detect version
         id: version
         run: |
           set -euo pipefail
           # head へ直接パイプすると SIGPIPE で pipefail が誤発火するため、一度ファイルに落とす
-          "$AAPT2" dump badging "$BASE_APK" > badging.txt
+          "$AAPT2" dump badging "$CHECK_APK" > badging.txt
           badging="$(head -n 1 badging.txt)"
           echo "$badging"
           pkg="$(printf '%s' "$badging" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")"
@@ -203,7 +250,7 @@ jobs:
           # aapt2 で取れなかった場合のフォールバック
           if [ -z "$vn" ] || [ -z "$vc" ]; then
             echo "aapt2 からバージョンを取得できませんでした。APKEditor にフォールバックします。"
-            info="$(java -jar tools/APKEditor.jar info -i "$BASE_APK" -package -version-code -version-name)"
+            info="$(java -jar tools/APKEditor.jar info -i "$CHECK_APK" -package -version-code -version-name)"
             echo "$info"
             # sed -n 1p は head と違い入力を最後まで読むので SIGPIPE を起こさない
             if [ -z "$vn" ]; then
@@ -259,7 +306,94 @@ jobs:
           fi
 
       # ------------------------------------------------------------------
-      # 6. 分割 APK を単一 APK にマージ（NPatch でパッチを当てるため）
+      # 6. 新バージョンだった日のみ、分割 APK 一式 + 追加ファイルを取得
+      #    空振りの日はステップ 5 で終わるので、base APK 1 本しか落とさない。
+      # ------------------------------------------------------------------
+      - name: Download full APK set
+        if: steps.check.outputs.skip != 'true' && env.FULL_DOWNLOADED != 'true'
+        env:
+          GOOGLE_EMAIL: ${{ secrets.GOOGLE_EMAIL }}
+          AAS_TOKEN: ${{ secrets.AAS_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f apkeep.ini' EXIT
+          # 判定に使った base APK はもう使わないので、ランナーのディスクを空ける
+          rm -rf out/check
+          mkdir -p out/full
+          ( umask 077; printf '[google]\nemail = %s\naas_token = %s\n' \
+              "$GOOGLE_EMAIL" "$AAS_TOKEN" > apkeep.ini )
+
+          tools/apkeep \
+            -a "$PACKAGE" \
+            -d google-play \
+            -i apkeep.ini \
+            --accept-tos \
+            -o "split_apk=1,include_additional_files=1,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
+            out/full < /dev/null
+
+          # apkeep は一部の失敗を "Skipping..." と出しつつ exit 0 で終えるため、
+          # 成果物の存在は必ず自前で検証する
+          if [ -f "out/full/$PACKAGE/$PACKAGE.apk" ]; then
+            echo "HAS_SPLITS=true" >> "$GITHUB_ENV"
+            echo "BASE_APK=out/full/$PACKAGE/$PACKAGE.apk" >> "$GITHUB_ENV"
+            echo "SPLIT_DIR=out/full/$PACKAGE" >> "$GITHUB_ENV"
+          elif [ -f "out/full/$PACKAGE.apk" ]; then
+            echo "HAS_SPLITS=false" >> "$GITHUB_ENV"
+            echo "BASE_APK=out/full/$PACKAGE.apk" >> "$GITHUB_ENV"
+          else
+            echo "::error::apkeep が APK を出力しませんでした（AAS トークンの失効、ToS 未同意などを確認してください）"
+            ls -laR out || true
+            exit 1
+          fi
+
+          echo "--- downloaded files ---"
+          find out/full -type f -printf '%10s  %p\n' | sort -k2
+
+      # ------------------------------------------------------------------
+      # 7. フル取得した base APK で版を再確認
+      #    判定用の DL とフル DL の間に Play が新版を公開すると版がずれ、後段の
+      #    バージョン一致チェックが誤検知で落ちる。成果物側の値を正として扱い直す。
+      # ------------------------------------------------------------------
+      - name: Re-detect version from full download
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_EXISTS_CHECKED: ${{ steps.check.outputs.release_exists }}
+        run: |
+          set -euo pipefail
+          "$AAPT2" dump badging "$BASE_APK" > badging-full.txt
+          badging="$(head -n 1 badging-full.txt)"
+          echo "$badging"
+          vc="$(printf '%s' "$badging" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+          vn="$(printf '%s' "$badging" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+
+          if [ -z "$vn" ] || [ -z "$vc" ]; then
+            echo "::warning::フル取得後の版を読み取れませんでした。判定時の $VERSION_NAME ($VERSION_CODE) をそのまま使います。"
+            echo "RELEASE_EXISTS=${RELEASE_EXISTS_CHECKED:-false}" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          if [ "$vn" = "$VERSION_NAME" ] && [ "$vc" = "$VERSION_CODE" ]; then
+            echo "version unchanged: $vn ($vc)"
+            echo "RELEASE_EXISTS=${RELEASE_EXISTS_CHECKED:-false}" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          echo "::warning::判定後に Play 側の版が変わりました: $VERSION_NAME ($VERSION_CODE) -> $vn ($vc)。成果物側の版でリリースします。"
+          exists=false
+          if gh release view "v$vn" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exists=true
+            echo "::warning::v$vn は既にリリース済みです。作り直します。"
+          fi
+          {
+            echo "VERSION_NAME=$vn"
+            echo "VERSION_CODE=$vc"
+            echo "TAG=v$vn"
+            echo "RELEASE_EXISTS=$exists"
+          } >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------
+      # 8. 分割 APK を単一 APK にマージ（NPatch でパッチを当てるため）
       # ------------------------------------------------------------------
       - name: Merge split APKs into a single APK
         if: steps.check.outputs.skip != 'true'
@@ -282,7 +416,7 @@ jobs:
           ls -l dist/
 
       # ------------------------------------------------------------------
-      # 7. zipalign + 署名
+      # 9. zipalign + 署名
       #    マージすると Play の署名は必ず無効になるので署名し直す。
       #    NPatch は独自の鍵で再署名するため、鍵が固定でなくても支障はない。
       # ------------------------------------------------------------------
@@ -351,8 +485,8 @@ jobs:
           echo "verified: $vn ($vc)"
 
       # ------------------------------------------------------------------
-      # 8. Play 公式署名が残ったオリジナル分割 APK も保全用に添付する
-      #    （不要ならこのステップと下の assets の1行を消すだけで外せます）
+      # 10. Play 公式署名が残ったオリジナル分割 APK も保全用に添付する
+      #     （不要ならこのステップと下の assets の1行を消すだけで外せます）
       # ------------------------------------------------------------------
       - name: Package original Play splits
         if: steps.check.outputs.skip != 'true' && env.HAS_SPLITS == 'true'
@@ -364,7 +498,6 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_EXISTS: ${{ steps.check.outputs.release_exists }}
         run: |
           set -euo pipefail
           apk="dist/LINE_${VERSION_NAME}.apk"

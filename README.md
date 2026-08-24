@@ -13,14 +13,14 @@ Google Play 上の **LINE for Android**（`jp.naver.line.android`）を 1 日 1 
 
 [`.github/workflows/line-apk-release.yml`](.github/workflows/line-apk-release.yml) が毎日 **03:00 JST**（18:00 UTC）に実行され、次の流れで処理します。
 
-1. [apkeep](https://github.com/EFForg/apkeep) で **Google Play から**最新版をダウンロード（`-d google-play`、分割 APK 込み）
+1. [apkeep](https://github.com/EFForg/apkeep) で **Google Play から base APK だけ**をダウンロード（`-d google-play -o split_apk=0`）
 2. `aapt2 dump badging` で `versionName` / `versionCode` を取得
 3. 同じ `versionName` の Release が既にあれば**そこで終了**（新バージョンが出ていない）
-4. 新しければ [APKEditor](https://github.com/REAndroid/APKEditor) で分割 APK を単一 APK にマージ
+4. 新しければ改めて**分割 APK 一式 + 追加ファイル**をダウンロードし、[APKEditor](https://github.com/REAndroid/APKEditor) で単一 APK にマージ
 5. `zipalign` + `apksigner` で整列・署名し、`apksigner verify` とバージョン一致を検証
 6. `v<versionName>` タグで Release を作成し、APK を添付
 
-Google Play には「ダウンロードせずに最新バージョン番号だけを知る」手段が無く、旧バージョンの配布も行われていません。そのため毎日ダウンロードしてから既存 Release と突き合わせる方式にしています。
+Google Play には「ダウンロードせずに最新バージョン番号だけを知る」手段が無く、旧バージョンの配布も行われていません。ただし版の判定に必要なのは base APK の manifest だけなので、**毎日落とすのは base APK 1 本だけ**にし、分割 APK 一式は新しい版だった日にのみ取得します（base APK だけを取得できなかった日は、自動でフル取得にフォールバックします）。
 
 ## Release の中身
 
