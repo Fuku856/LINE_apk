@@ -53,6 +53,36 @@ jobs:
           [ "$missing" -eq 0 ] || exit 1
           echo "required secrets: OK"
 
+      # ------------------------------------------------------------------
+      # 0b. 署名鍵の設定チェック
+      #     ここでも値は出力しない。設定漏れ（keystore だけあってパスワードが
+      #     無い等）は、APK を DL した後ではなく先に落とす。
+      # ------------------------------------------------------------------
+      - name: Preflight - check signing secrets
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_KS_PASS: ${{ secrets.SIGNING_KS_PASS }}
+          SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
+            if [ -z "${SIGNING_KS_PASS:-}" ]; then
+              echo "::error::'SIGNING_KEYSTORE_B64' はありますが 'SIGNING_KS_PASS' が未設定です (docs/setup-signing-key.md 参照)"
+              exit 1
+            fi
+            if [ -z "${SIGNING_KEY_ALIAS:-}" ]; then
+              echo "::warning::'SIGNING_KEY_ALIAS' が未設定です。鍵が複数入った keystore では署名に失敗します。"
+            fi
+            echo "::notice::自前の署名鍵で APK を署名します。"
+          else
+            if [ -n "${SIGNING_KS_PASS:-}${SIGNING_KEY_PASS:-}${SIGNING_KEY_ALIAS:-}" ]; then
+              echo "::error::署名鍵のパスワード / エイリアスはありますが 'SIGNING_KEYSTORE_B64' が未設定です。scripts/setup-signing-key.bat で 4 つまとめて登録し直してください。"
+              exit 1
+            fi
+            echo "::warning::署名鍵の secret が未設定です。このビルド限りの使い捨て鍵で署名します（毎回署名が変わり、端末では上書き更新できません）。"
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -418,7 +448,9 @@ jobs:
       # ------------------------------------------------------------------
       # 9. zipalign + 署名
       #    マージすると Play の署名は必ず無効になるので署名し直す。
-      #    NPatch は独自の鍵で再署名するため、鍵が固定でなくても支障はない。
+      #    自前の鍵（SIGNING_KEYSTORE_B64 など）が設定されていれば、分割配信で
+      #    なかった日も含めて必ずその鍵で署名する。毎回同じ署名になるので、
+      #    端末側で前回の APK を上書き更新できる。
       # ------------------------------------------------------------------
       - name: Align and sign
         if: steps.check.outputs.skip != 'true'
@@ -431,27 +463,63 @@ jobs:
           set -euo pipefail
           out="dist/LINE_${VERSION_NAME}.apk"
 
-          if [ "$HAS_SPLITS" != "true" ]; then
+          # 自前の鍵が無く、かつ Play が単一 APK を配信した場合だけ、
+          # 手を加えていない = 公式署名が有効な APK をそのまま出す
+          if [ -z "${SIGNING_KEYSTORE_B64:-}" ] && [ "$HAS_SPLITS" != "true" ]; then
             cp dist/merged.apk "$out"
-            echo "SIGNING_MODE=Google Play 公式署名（無変更）" >> "$GITHUB_ENV"
+            {
+              echo "SIGNING_MODE=Google Play 公式署名（無変更）"
+              echo "RESIGNED=false"
+            } >> "$GITHUB_ENV"
             exit 0
           fi
 
           "$ZIPALIGN" -p -f 4 dist/merged.apk dist/aligned.apk
 
           if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
-            ( umask 077; printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > keystore.jks )
-            KS_PASS="${SIGNING_KS_PASS:-}"
+            # 貼り付けミスに強くするため、base64 の改行・空白は落としてから復号する
+            # set -e で即死させず、失敗を自分で判定して分かりやすいエラーにする
+            decode_rc=0
+            ( umask 077; printf '%s' "$SIGNING_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > keystore.jks ) || decode_rc=$?
+            if [ "$decode_rc" -ne 0 ] || [ ! -s keystore.jks ]; then
+              echo "::error::SIGNING_KEYSTORE_B64 を復号できませんでした（base64 が壊れている / 途中で切れている）。scripts/setup-signing-key.bat で登録し直してください。"
+              exit 1
+            fi
+            KS_PASS="$SIGNING_KS_PASS"
             KEY_PASS="${SIGNING_KEY_PASS:-$KS_PASS}"
             export KS_PASS KEY_PASS
+
+            args=( --ks keystore.jks --ks-pass env:KS_PASS --key-pass env:KEY_PASS )
             if [ -n "${SIGNING_KEY_ALIAS:-}" ]; then
-              "$APKSIGNER" sign --ks keystore.jks --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
-                --ks-key-alias "$SIGNING_KEY_ALIAS" --out "$out" dist/aligned.apk
-            else
-              "$APKSIGNER" sign --ks keystore.jks --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
-                --out "$out" dist/aligned.apk
+              args+=( --ks-key-alias "$SIGNING_KEY_ALIAS" )
             fi
-            echo "SIGNING_MODE=リポジトリ secret の固定鍵" >> "$GITHUB_ENV"
+
+            # keystore 形式は無指定なら JDK 既定（17 では PKCS12）になる。
+            # .jks を渡された場合に備え、明示指定へフォールバックする。
+            signed=false
+            for kstype in default PKCS12 JKS; do
+              if [ "$kstype" = "default" ]; then
+                type_args=()
+              else
+                type_args=( --ks-type "$kstype" )
+              fi
+              rm -f "$out"
+              if "$APKSIGNER" sign "${args[@]}" ${type_args[@]+"${type_args[@]}"} \
+                   --out "$out" dist/aligned.apk > sign.log 2>&1; then
+                signed=true
+                echo "signed with keystore type: $kstype"
+                break
+              fi
+            done
+            if [ "$signed" != "true" ]; then
+              echo "::error::自前の鍵での署名に失敗しました。SIGNING_KS_PASS / SIGNING_KEY_PASS / SIGNING_KEY_ALIAS と keystore の形式を確認してください（scripts/setup-signing-key.bat で再登録できます）"
+              tail -n 20 sign.log || true
+              exit 1
+            fi
+            {
+              echo "SIGNING_MODE=あなたの署名鍵（リポジトリ secret に登録された固定鍵）"
+              echo "RESIGNED=true"
+            } >> "$GITHUB_ENV"
           else
             KS_PASS="$(openssl rand -hex 24)"
             KEY_PASS="$KS_PASS"
@@ -461,17 +529,26 @@ jobs:
               -dname "CN=LINE APK CI, OU=CI, O=LINE_apk, C=JP" > /dev/null
             "$APKSIGNER" sign --ks keystore.jks --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
               --ks-key-alias ci --out "$out" dist/aligned.apk
-            echo "SIGNING_MODE=このビルド限りの使い捨て鍵（毎回変わります）" >> "$GITHUB_ENV"
+            {
+              echo "SIGNING_MODE=このビルド限りの使い捨て鍵（毎回変わります）"
+              echo "RESIGNED=true"
+            } >> "$GITHUB_ENV"
           fi
 
-          rm -f keystore.jks dist/aligned.apk
+          rm -f keystore.jks dist/aligned.apk sign.log
 
       - name: Verify output APK
         if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
           out="dist/LINE_${VERSION_NAME}.apk"
-          "$APKSIGNER" verify --print-certs "$out"
+          "$APKSIGNER" verify --print-certs "$out" > certs.txt
+          cat certs.txt
+          # 署名証明書の指紋を Release ノートに載せる（自分の鍵かを受け取り側で確認できる）
+          signer_sha="$(sed -n 's/.*certificate SHA-256 digest:[[:space:]]*//p' certs.txt | sed -n 1p | tr -d '\r')"
+          if [ -n "$signer_sha" ]; then
+            echo "SIGNER_SHA256=$signer_sha" >> "$GITHUB_ENV"
+          fi
 
           "$AAPT2" dump badging "$out" > badging-merged.txt
           badging="$(head -n 1 badging-merged.txt)"
@@ -520,6 +597,9 @@ jobs:
             echo "| 取得元 | Google Play（apkeep ${APKEEP_VERSION} / device=${PLAY_DEVICE}） |"
             echo "| 単一 APK へのマージ | ${merged} |"
             echo "| 署名 | ${SIGNING_MODE} |"
+            if [ -n "${SIGNER_SHA256:-}" ]; then
+              echo "| 署名証明書 SHA-256 | \`${SIGNER_SHA256}\` |"
+            fi
             echo "| サイズ | ${size} |"
             echo "| SHA-256 | \`${sha}\` |"
             echo "| 取得日時 | $(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M:%S %Z') |"
@@ -527,6 +607,12 @@ jobs:
             echo "\`LINE_${VERSION_NAME}.apk\` は NPatch などでローカルパッチを当てる用途を想定した単一 APK です。"
             if [ "$HAS_SPLITS" = "true" ]; then
               echo "マージの過程で Google Play の公式署名は失われています。オリジナルの署名付き分割 APK は \`LINE_${VERSION_NAME}_play-splits.zip\` に含まれています。"
+            elif [ "${RESIGNED:-false}" = "true" ]; then
+              echo "Play から単一 APK として配信されたものを、上記の鍵で再署名しています（Google Play の公式署名ではありません）。"
+            fi
+            if [ "${RESIGNED:-false}" = "true" ] && [ -n "${SIGNER_SHA256:-}" ]; then
+              echo
+              echo "署名証明書の SHA-256 が前回と同じであれば同じ鍵で署名されているので、端末上で上書き更新できます。"
             fi
           } > dist/notes.md
 
@@ -557,6 +643,9 @@ jobs:
             echo
             echo "- パッケージ: \`${PACKAGE}\`"
             echo "- 検出バージョン: \`${VERSION_NAME:-未検出}\` (versionCode \`${VERSION_CODE:-?}\`)"
+            if [ -n "${SIGNING_MODE:-}" ]; then
+              echo "- 署名: ${SIGNING_MODE}"
+            fi
             if [ "${SKIPPED:-}" = "true" ]; then
               echo "- 結果: **スキップ**（\`${TAG:-?}\` は既にリリース済み）"
             elif [ -n "${TAG:-}" ]; then
@@ -569,4 +658,4 @@ jobs:
       # 認証情報の後片付け（失敗時も必ず実行）
       - name: Cleanup credentials
         if: always()
-        run: rm -f apkeep.ini keystore.jks
+        run: rm -f apkeep.ini keystore.jks sign.log

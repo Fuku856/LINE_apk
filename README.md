@@ -31,6 +31,8 @@ Google Play には「ダウンロードせずに最新バージョン番号だ�
 
 `LINE_<version>.apk` は分割 APK の結合により **Google Play の公式署名が失われています**。ワークフロー側で改めて署名していますが、これは公式の署名ではありません。オリジナルの署名を確認したい場合は `_play-splits.zip` 側を参照してください。
 
+署名鍵を Secrets に登録しておくと、**毎回あなたの鍵で署名**されます（前回の APK に上書き更新できます）。未登録の場合はビルドごとに使い捨ての鍵になるため、更新インストールできず毎回アンインストールが必要です。Release ノートには使われた鍵の種別と証明書の SHA-256 が記録されます。→ **[docs/setup-signing-key.md](docs/setup-signing-key.md)**
+
 ## セットアップ
 
 Google Play からのダウンロードには Google アカウントの認証が必要です。**このリポジトリの Repository secrets** に以下を登録してください。
@@ -39,9 +41,16 @@ Google Play からのダウンロードには Google アカウントの認証が
 | --- | --- | --- |
 | `GOOGLE_EMAIL` | ✅ | 取得に使う Google アカウントのメールアドレス |
 | `AAS_TOKEN` | ✅ | 上記アカウントの AAS トークン |
-| `SIGNING_KEYSTORE_B64` / `SIGNING_KS_PASS` / `SIGNING_KEY_PASS` / `SIGNING_KEY_ALIAS` | 任意 | 署名鍵をリリース間で固定したい場合 |
+| `SIGNING_KEYSTORE_B64` / `SIGNING_KS_PASS` / `SIGNING_KEY_PASS` / `SIGNING_KEY_ALIAS` | 推奨 | APK を**自分の署名鍵**で署名する（4 つセットで登録。未登録なら使い捨ての鍵になります） |
 
-Windows なら [`scripts\setup-aas-token.bat`](scripts/setup-aas-token.bat) をダブルクリックするだけで、apkeep のダウンロード → AAS トークンへの交換 → Secrets 登録までまとめて実行できます（`oauth_token` を貼り付けるだけ）。詳細と手動手順は **[docs/setup-aas-token.md](docs/setup-aas-token.md)** を参照してください。
+Windows ならダブルクリックで済むセットアップスクリプトを用意しています。
+
+| スクリプト | 役割 | 詳細 |
+| --- | --- | --- |
+| [`scripts\setup-aas-token.bat`](scripts/setup-aas-token.bat) | apkeep のダウンロード → `oauth_token` を AAS トークンに交換 → `GOOGLE_EMAIL` / `AAS_TOKEN` を登録 | [docs/setup-aas-token.md](docs/setup-aas-token.md) |
+| [`scripts\setup-signing-key.bat`](scripts/setup-signing-key.bat) | 署名鍵の作成 or 既存キーストアの選択 → 検証 → base64 化 → `SIGNING_*` を 4 つ登録 | [docs/setup-signing-key.md](docs/setup-signing-key.md) |
+
+どちらも値は `gh` の標準入力経由で渡すため、コマンドライン引数にも画面にも出しません。
 
 トークンの値は secrets にのみ置き、ワークフロー YAML・README・スクリプトには一切書きません。ワークフローは secrets をステップの `env:` 経由で受け取り、コマンドライン引数にも載せず（`apkeep.ini` を実行時に生成して `-i` で渡し、ジョブ終了時に削除）ログにも出力しません。
 
@@ -63,3 +72,4 @@ Actions タブ → **LINE APK Release** → **Run workflow** から手動実行�
 | apkeep / APKEditor のバージョン | `env.APKEEP_VERSION` / `env.APKEDITOR_VERSION` |
 | Play に名乗るデバイス | `env.PLAY_DEVICE`（既定 `px_9a`） |
 | `_play-splits.zip` を添付しない | `Package original Play splits` ステップと、`Create GitHub Release` の `assets+=(...)` の分岐を削除 |
+| 署名鍵 | Repository secrets（`scripts\setup-signing-key.bat` で登録／差し替え） |
