@@ -1,0 +1,432 @@
+name: LINE APK Release
+
+on:
+  schedule:
+    # 18:00 UTC = 03:00 JST（1日1回、最新版が出ているかをチェックする）
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '同じバージョンでも Release を作り直す（既存 Release は削除されます）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: line-apk-release
+  cancel-in-progress: false
+
+env:
+  PACKAGE: jp.naver.line.android
+  APKEEP_VERSION: '1.0.0'
+  APKEDITOR_VERSION: '1.4.9'
+  # Google Play に対して名乗るデバイスプロファイル（apkeep の既定値）
+  PLAY_DEVICE: px_9a
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ------------------------------------------------------------------
+      # 0. 認証情報の存在チェック
+      #    値そのものは絶対に出力しない。空のまま進むと apkeep が stdin の
+      #    プロンプトで待ち続けるため、ここで先に落とす。
+      # ------------------------------------------------------------------
+      - name: Preflight - check required secrets
+        env:
+          GOOGLE_EMAIL: ${{ secrets.GOOGLE_EMAIL }}
+          AAS_TOKEN: ${{ secrets.AAS_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${GOOGLE_EMAIL:-}" ]; then
+            echo "::error::Repository secret 'GOOGLE_EMAIL' が未設定です (docs/setup-aas-token.md 参照)"
+            missing=1
+          fi
+          if [ -z "${AAS_TOKEN:-}" ]; then
+            echo "::error::Repository secret 'AAS_TOKEN' が未設定です (docs/setup-aas-token.md 参照)"
+            missing=1
+          fi
+          [ "$missing" -eq 0 ] || exit 1
+          echo "required secrets: OK"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          sudo rm -rf /usr/local/lib/android/sdk/ndk || true
+          df -h /
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ------------------------------------------------------------------
+      # 1. Android build-tools (aapt2 / zipalign / apksigner) の解決
+      # ------------------------------------------------------------------
+      - name: Check for Android build-tools
+        id: sdkcheck
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if ls -d "$sdk"/build-tools/*/ >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Android SDK (fallback)
+        if: steps.sdkcheck.outputs.found != 'true'
+        uses: android-actions/setup-android@v3
+
+      - name: Locate Android build-tools
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          # build-tools のバージョンは runner イメージ更新で変わるためハードコードしない
+          bt="$(ls -d "$sdk"/build-tools/*/ 2>/dev/null | sort -V | tail -n 1 || true)"
+          bt="${bt%/}"
+          if [ -z "$bt" ] || [ ! -x "$bt/aapt2" ]; then
+            echo "::error::Android build-tools が $sdk 配下に見つかりません"
+            exit 1
+          fi
+          echo "using build-tools: $bt"
+          {
+            echo "AAPT2=$bt/aapt2"
+            echo "ZIPALIGN=$bt/zipalign"
+            echo "APKSIGNER=$bt/apksigner"
+          } >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------
+      # 2. apkeep / APKEditor の用意
+      # ------------------------------------------------------------------
+      - name: Cache tools
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: tools
+          key: tools-apkeep${{ env.APKEEP_VERSION }}-apkeditor${{ env.APKEDITOR_VERSION }}
+
+      - name: Install apkeep and APKEditor
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          curl -fsSL --retry 3 -o tools/apkeep \
+            "https://github.com/EFForg/apkeep/releases/download/${APKEEP_VERSION}/apkeep-x86_64-unknown-linux-gnu"
+          chmod +x tools/apkeep
+          curl -fsSL --retry 3 -o tools/APKEditor.jar \
+            "https://github.com/REAndroid/APKEditor/releases/download/V${APKEDITOR_VERSION}/APKEditor-${APKEDITOR_VERSION}.jar"
+
+      - name: Show tool versions
+        run: |
+          set -euo pipefail
+          tools/apkeep --version
+          java -jar tools/APKEditor.jar -version
+
+      # ------------------------------------------------------------------
+      # 3. Google Play から最新版を取得
+      #    Play は旧バージョンを配布しないので、取得できるのは常に最新版のみ。
+      #    secret は env 経由で受け取り、argv には載せず ini 経由で渡す。
+      # ------------------------------------------------------------------
+      - name: Download latest APK from Google Play
+        env:
+          GOOGLE_EMAIL: ${{ secrets.GOOGLE_EMAIL }}
+          AAS_TOKEN: ${{ secrets.AAS_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          ( umask 077; printf '[google]\nemail = %s\naas_token = %s\n' \
+              "$GOOGLE_EMAIL" "$AAS_TOKEN" > apkeep.ini )
+
+          # stdin を閉じる: 認証情報が読めなかった場合の対話プロンプトでハングさせない
+          tools/apkeep \
+            -a "$PACKAGE" \
+            -d google-play \
+            -i apkeep.ini \
+            --accept-tos \
+            -o "split_apk=1,include_additional_files=1,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
+            out < /dev/null
+
+          rm -f apkeep.ini
+
+          # apkeep は一部の失敗を "Skipping..." と出しつつ exit 0 で終えるため、
+          # 成果物の存在は必ず自前で検証する
+          if [ -f "out/$PACKAGE/$PACKAGE.apk" ]; then
+            echo "HAS_SPLITS=true" >> "$GITHUB_ENV"
+            echo "BASE_APK=out/$PACKAGE/$PACKAGE.apk" >> "$GITHUB_ENV"
+            echo "SPLIT_DIR=out/$PACKAGE" >> "$GITHUB_ENV"
+          elif [ -f "out/$PACKAGE.apk" ]; then
+            echo "HAS_SPLITS=false" >> "$GITHUB_ENV"
+            echo "BASE_APK=out/$PACKAGE.apk" >> "$GITHUB_ENV"
+          else
+            echo "::error::apkeep が APK を出力しませんでした（AAS トークンの失効、ToS 未同意などを確認してください）"
+            ls -laR out || true
+            exit 1
+          fi
+
+          echo "--- downloaded files ---"
+          find out -type f -printf '%10s  %p\n' | sort -k2
+
+      # ------------------------------------------------------------------
+      # 4. バージョン検出
+      #    Play には「DL 前に最新バージョンを知る」手段が無いため、
+      #    毎日ダウンロードしてから既存リリースと突き合わせる。
+      # ------------------------------------------------------------------
+      - name: Detect version
+        id: version
+        run: |
+          set -euo pipefail
+          # head へ直接パイプすると SIGPIPE で pipefail が誤発火するため、一度ファイルに落とす
+          "$AAPT2" dump badging "$BASE_APK" > badging.txt
+          badging="$(head -n 1 badging.txt)"
+          echo "$badging"
+          pkg="$(printf '%s' "$badging" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")"
+          vc="$(printf '%s' "$badging" | sed -n "s/.*versionCode='\\([^']*\\)'.*/\\1/p")"
+          vn="$(printf '%s' "$badging" | sed -n "s/.*versionName='\\([^']*\\)'.*/\\1/p")"
+
+          # aapt2 で取れなかった場合のフォールバック
+          if [ -z "$vn" ] || [ -z "$vc" ]; then
+            echo "aapt2 からバージョンを取得できませんでした。APKEditor にフォールバックします。"
+            info="$(java -jar tools/APKEditor.jar info -i "$BASE_APK" -package -version-code -version-name)"
+            echo "$info"
+            # sed -n 1p は head と違い入力を最後まで読むので SIGPIPE を起こさない
+            if [ -z "$vn" ]; then
+              vn="$(printf '%s' "$info" | sed -n 's/.*[Vv]ersion[Nn]ame[[:space:]]*[=:][[:space:]]*//p' | sed -n 1p | tr -d '\r')"
+            fi
+            if [ -z "$vc" ]; then
+              vc="$(printf '%s' "$info" | sed -n 's/.*[Vv]ersion[Cc]ode[[:space:]]*[=:][[:space:]]*//p' | sed -n 1p | tr -d '\r')"
+            fi
+          fi
+
+          if [ -z "$vn" ] || [ -z "$vc" ]; then
+            echo "::error::versionName / versionCode を取得できませんでした"
+            exit 1
+          fi
+          if [ -n "$pkg" ] && [ "$pkg" != "$PACKAGE" ]; then
+            echo "::error::想定外のパッケージを取得しました: $pkg (expected $PACKAGE)"
+            exit 1
+          fi
+
+          echo "versionName=$vn / versionCode=$vc"
+          {
+            echo "VERSION_NAME=$vn"
+            echo "VERSION_CODE=$vc"
+            echo "TAG=v$vn"
+          } >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------------
+      # 5. 既にリリース済みなら以降を丸ごとスキップ
+      # ------------------------------------------------------------------
+      - name: Check existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          exists=false
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exists=true
+          fi
+          echo "release_exists=$exists" >> "$GITHUB_OUTPUT"
+
+          if [ "$exists" = "true" ] && [ "${FORCE:-false}" != "true" ]; then
+            echo "::notice::$TAG は既にリリース済みです。新しいバージョンはまだ出ていません。"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            if [ "$exists" = "true" ]; then
+              echo "::warning::force=true のため既存の $TAG を作り直します。"
+            else
+              echo "::notice::新しいバージョン $VERSION_NAME ($VERSION_CODE) を検出しました。"
+            fi
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ------------------------------------------------------------------
+      # 6. 分割 APK を単一 APK にマージ（NPatch でパッチを当てるため）
+      # ------------------------------------------------------------------
+      - name: Merge split APKs into a single APK
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "$HAS_SPLITS" = "true" ]; then
+            java -Xmx6g -jar tools/APKEditor.jar m \
+              -i "$SPLIT_DIR" \
+              -o dist/merged.apk \
+              -clean-meta \
+              -validate-modules \
+              -extractNativeLibs true \
+              -f
+          else
+            # 分割配信ではなかった場合は Play 公式署名のまま使う
+            echo "分割 APK ではないため、マージは不要です。"
+            cp "$BASE_APK" dist/merged.apk
+          fi
+          ls -l dist/
+
+      # ------------------------------------------------------------------
+      # 7. zipalign + 署名
+      #    マージすると Play の署名は必ず無効になるので署名し直す。
+      #    NPatch は独自の鍵で再署名するため、鍵が固定でなくても支障はない。
+      # ------------------------------------------------------------------
+      - name: Align and sign
+        if: steps.check.outputs.skip != 'true'
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_KS_PASS: ${{ secrets.SIGNING_KS_PASS }}
+          SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          out="dist/LINE_${VERSION_NAME}.apk"
+
+          if [ "$HAS_SPLITS" != "true" ]; then
+            cp dist/merged.apk "$out"
+            echo "SIGNING_MODE=Google Play 公式署名（無変更）" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          "$ZIPALIGN" -p -f 4 dist/merged.apk dist/aligned.apk
+
+          if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
+            ( umask 077; printf '%s' "$SIGNING_KEYSTORE_B64" | base64 -d > keystore.jks )
+            KS_PASS="${SIGNING_KS_PASS:-}"
+            KEY_PASS="${SIGNING_KEY_PASS:-$KS_PASS}"
+            export KS_PASS KEY_PASS
+            if [ -n "${SIGNING_KEY_ALIAS:-}" ]; then
+              "$APKSIGNER" sign --ks keystore.jks --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+                --ks-key-alias "$SIGNING_KEY_ALIAS" --out "$out" dist/aligned.apk
+            else
+              "$APKSIGNER" sign --ks keystore.jks --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+                --out "$out" dist/aligned.apk
+            fi
+            echo "SIGNING_MODE=リポジトリ secret の固定鍵" >> "$GITHUB_ENV"
+          else
+            KS_PASS="$(openssl rand -hex 24)"
+            KEY_PASS="$KS_PASS"
+            export KS_PASS KEY_PASS
+            keytool -genkeypair -keystore keystore.jks -alias ci -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass:env KS_PASS -keypass:env KEY_PASS \
+              -dname "CN=LINE APK CI, OU=CI, O=LINE_apk, C=JP" > /dev/null
+            "$APKSIGNER" sign --ks keystore.jks --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+              --ks-key-alias ci --out "$out" dist/aligned.apk
+            echo "SIGNING_MODE=このビルド限りの使い捨て鍵（毎回変わります）" >> "$GITHUB_ENV"
+          fi
+
+          rm -f keystore.jks dist/aligned.apk
+
+      - name: Verify output APK
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          out="dist/LINE_${VERSION_NAME}.apk"
+          "$APKSIGNER" verify --print-certs "$out"
+
+          "$AAPT2" dump badging "$out" > badging-merged.txt
+          badging="$(head -n 1 badging-merged.txt)"
+          echo "$badging"
+          vc="$(printf '%s' "$badging" | sed -n "s/.*versionCode='\\([^']*\\)'.*/\\1/p")"
+          vn="$(printf '%s' "$badging" | sed -n "s/.*versionName='\\([^']*\\)'.*/\\1/p")"
+          if [ "$vn" != "$VERSION_NAME" ] || [ "$vc" != "$VERSION_CODE" ]; then
+            echo "::error::マージ後のバージョンが base と一致しません ($vn/$vc != $VERSION_NAME/$VERSION_CODE)"
+            exit 1
+          fi
+          echo "verified: $vn ($vc)"
+
+      # ------------------------------------------------------------------
+      # 8. Play 公式署名が残ったオリジナル分割 APK も保全用に添付する
+      #    （不要ならこのステップと下の assets の1行を消すだけで外せます）
+      # ------------------------------------------------------------------
+      - name: Package original Play splits
+        if: steps.check.outputs.skip != 'true' && env.HAS_SPLITS == 'true'
+        run: |
+          set -euo pipefail
+          zip -j -q "dist/LINE_${VERSION_NAME}_play-splits.zip" "$SPLIT_DIR"/*
+
+      - name: Create GitHub Release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_EXISTS: ${{ steps.check.outputs.release_exists }}
+        run: |
+          set -euo pipefail
+          apk="dist/LINE_${VERSION_NAME}.apk"
+          sha="$(sha256sum "$apk" | cut -d' ' -f1)"
+          size="$(du -h "$apk" | cut -f1)"
+          if [ "$HAS_SPLITS" = "true" ]; then
+            merged="はい（APKEditor ${APKEDITOR_VERSION} で分割 APK を結合）"
+          else
+            merged="いいえ（Play から単一 APK として配信）"
+          fi
+
+          {
+            echo "**LINE for Android \`${VERSION_NAME}\`**"
+            echo
+            echo "| 項目 | 値 |"
+            echo "| --- | --- |"
+            echo "| パッケージ | \`${PACKAGE}\` |"
+            echo "| versionName | \`${VERSION_NAME}\` |"
+            echo "| versionCode | \`${VERSION_CODE}\` |"
+            echo "| 取得元 | Google Play（apkeep ${APKEEP_VERSION} / device=${PLAY_DEVICE}） |"
+            echo "| 単一 APK へのマージ | ${merged} |"
+            echo "| 署名 | ${SIGNING_MODE} |"
+            echo "| サイズ | ${size} |"
+            echo "| SHA-256 | \`${sha}\` |"
+            echo "| 取得日時 | $(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M:%S %Z') |"
+            echo
+            echo "\`LINE_${VERSION_NAME}.apk\` は NPatch などでローカルパッチを当てる用途を想定した単一 APK です。"
+            if [ "$HAS_SPLITS" = "true" ]; then
+              echo "マージの過程で Google Play の公式署名は失われています。オリジナルの署名付き分割 APK は \`LINE_${VERSION_NAME}_play-splits.zip\` に含まれています。"
+            fi
+          } > dist/notes.md
+
+          assets=("$apk")
+          if [ -f "dist/LINE_${VERSION_NAME}_play-splits.zip" ]; then
+            assets+=("dist/LINE_${VERSION_NAME}_play-splits.zip")
+          fi
+
+          if [ "${RELEASE_EXISTS:-false}" = "true" ]; then
+            echo "既存の $TAG を削除して作り直します"
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "LINE ${VERSION_NAME}" \
+            --notes-file dist/notes.md \
+            "${assets[@]}"
+
+      - name: Job summary
+        if: always()
+        env:
+          SKIPPED: ${{ steps.check.outputs.skip }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## LINE APK Release"
+            echo
+            echo "- パッケージ: \`${PACKAGE}\`"
+            echo "- 検出バージョン: \`${VERSION_NAME:-未検出}\` (versionCode \`${VERSION_CODE:-?}\`)"
+            if [ "${SKIPPED:-}" = "true" ]; then
+              echo "- 結果: **スキップ**（\`${TAG:-?}\` は既にリリース済み）"
+            elif [ -n "${TAG:-}" ]; then
+              echo "- 結果: リリース \`${TAG}\` を作成"
+            else
+              echo "- 結果: 失敗（ログを確認してください）"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 認証情報の後片付け（失敗時も必ず実行）
+      - name: Cleanup credentials
+        if: always()
+        run: rm -f apkeep.ini keystore.jks

@@ -1,0 +1,21 @@
+# 認証情報（絶対にコミットしない）
+apkeep.ini
+*.jks
+*.keystore
+*.p12
+*.b64
+
+# ワークフローの作業ディレクトリ
+tools/
+out/
+dist/
+*.apk
+*.apks
+*.xapk
+*.obb
+
+# セットアップスクリプトが落とすツール
+scripts/.tools/
+
+# 手動DLしたapkeepバイナリ置き場
+tool/
