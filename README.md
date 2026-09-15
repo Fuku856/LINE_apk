@@ -4,8 +4,6 @@ Google Play 上の **LINE**（`jp.naver.line.android`）を 1日1回チェック
 
 取得した APK は分割 APK ではなく **単一の APK にマージした状態**です。
 
-> [!WARNING]
-> LINE の APK を再配布する行為は、Google Play 利用規約および LY Corporation のソフトウェア利用条件に抵触する可能性があります。**このリポジトリは private にしておくことを強く推奨します**（private でも Release アセットのダウンロードは問題なく動作します）。
 
 ---
 
@@ -31,7 +29,7 @@ Google Play には「ダウンロードせずに最新バージョン番号だ�
 
 `LINE_<version>.apk` は分割 APK の結合により **Google Play の公式署名が失われています**。ワークフロー側で改めて署名していますが、これは公式の署名ではありません。オリジナルの署名を確認したい場合は `_play-splits.zip` 側を参照してください。
 
-署名鍵を Secrets に登録しておくと、**毎回あなたの鍵で署名**されます（前回の APK に上書き更新できます）。未登録の場合はビルドごとに使い捨ての鍵になるため、更新インストールできず毎回アンインストールが必要です。Release ノートには使われた鍵の種別と証明書の SHA-256 が記録されます。→ **[docs/setup-signing-key.md](docs/setup-signing-key.md)**
+署名鍵を Secrets に登録しておくと、あなたの鍵で署名されます。未登録の場合はビルドごとに使い捨ての鍵になるため、更新インストールできず毎回アンインストールが必要です。Release ノートには使われた鍵の種別と証明書の SHA-256 が記録されます。→ **[docs/setup-signing-key.md](docs/setup-signing-key.md)**
 
 ## セットアップ
 
