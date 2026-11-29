@@ -20,7 +20,7 @@ concurrency:
 
 env:
   PACKAGE: jp.naver.line.android
-  APKEEP_VERSION: '1.0.0'
+  APKEEP_VERSION: '1.1.0'
   APKEDITOR_VERSION: '1.4.9'
   # Google Play に対して名乗るデバイスプロファイル（apkeep の既定値）
   PLAY_DEVICE: px_9a
@@ -84,7 +84,7 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Free up disk space
         run: |
@@ -94,7 +94,7 @@ jobs:
           df -h /
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -140,7 +140,7 @@ jobs:
       # ------------------------------------------------------------------
       - name: Cache tools
         id: tools-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: tools
           key: tools-apkeep${{ env.APKEEP_VERSION }}-apkeditor${{ env.APKEDITOR_VERSION }}
@@ -150,11 +150,21 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p tools
-          curl -fsSL --retry 3 -o tools/apkeep \
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o tools/apkeep \
             "https://github.com/EFForg/apkeep/releases/download/${APKEEP_VERSION}/apkeep-x86_64-unknown-linux-gnu"
+          if ! printf '\x7fELF' | cmp -n 4 -s - tools/apkeep; then
+            echo "::error::ダウンロードした apkeep が有効な ELF 実行ファイルではありません"
+            rm -f tools/apkeep
+            exit 1
+          fi
           chmod +x tools/apkeep
-          curl -fsSL --retry 3 -o tools/APKEditor.jar \
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o tools/APKEditor.jar \
             "https://github.com/REAndroid/APKEditor/releases/download/V${APKEDITOR_VERSION}/APKEditor-${APKEDITOR_VERSION}.jar"
+          if ! unzip -tq tools/APKEditor.jar >/dev/null 2>&1; then
+            echo "::error::ダウンロードした APKEditor.jar が破損しています（ZIP 整合性チェック失敗）"
+            rm -f tools/APKEditor.jar
+            exit 1
+          fi
 
       - name: Show tool versions
         run: |
@@ -183,62 +193,130 @@ jobs:
           AAS_TOKEN: ${{ secrets.AAS_TOKEN }}
         run: |
           set -euo pipefail
-          # 途中で抜けても認証情報を残さない
-          trap 'rm -f apkeep.ini' EXIT
-          mkdir -p out/check
+          # 途中で抜けても認証情報・一時ログを残さない
+          trap 'rm -f apkeep.ini apkeep.log' EXIT
           # secret 登録時に先頭へ BOM が混ざることがある（Windows PowerShell 経由）ので落とす
           bom=$'\xEF\xBB\xBF'
           ( umask 077; printf '[google]\nemail = %s\naas_token = %s\n' \
               "${GOOGLE_EMAIL#"$bom"}" "${AAS_TOKEN#"$bom"}" > apkeep.ini )
 
-          # stdin を閉じる: 認証情報が読めなかった場合の対話プロンプトでハングさせない
-          # apkeep は一部の失敗を "Skipping..." と出しつつ exit 0 で終えるため、
-          # 終了コードは参考情報として拾い、最終判断は成果物の有無で行う
-          set +e
-          tools/apkeep \
-            -a "$PACKAGE" \
-            -d google-play \
-            -i apkeep.ini \
-            --accept-tos \
-            -o "split_apk=0,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
-            out/check < /dev/null
-          rc=$?
-          set -e
-          [ "$rc" -eq 0 ] || echo "::warning::base APK の取得で apkeep が exit $rc を返しました"
+          # apkeep 実行ヘルパー:
+          #   - gpapi は split_apk=1 時に 1 回目で <out>/<pkg>/ を作成するため、内部リトライが
+          #     DirectoryExists で即死する。毎回出力先をクリーンアップしてから呼び出す。
+          #   - 非 TTY 環境では apkeep 内部の個別 DL エラー出力（MultiProgress::println）が
+          #     抑制され exit 0 で終わるため、完了ログと APK の ZIP 整合性まで検証する。
+          #   戻り値: 0=成功 / 2=認証・ToS エラー（リトライ不要） / 1=DL 失敗
+          SAW_DOWNLOADING=false
+          run_apkeep_with_retry() {
+            local out_dir="$1"
+            local opts="$2"
+            local max_attempts="$3"
+            local delays=(15 30 60 60)
+            local attempt=1
 
-          check_apk=""
-          for cand in "out/check/$PACKAGE.apk" "out/check/$PACKAGE/$PACKAGE.apk"; do
-            if [ -f "$cand" ]; then
-              check_apk="$cand"
-              break
-            fi
-          done
-          if [ -z "$check_apk" ]; then
-            # sed -n 1p は head と違い入力を最後まで読むので SIGPIPE を起こさない
-            check_apk="$(find out/check -type f -name '*.apk' | sort | sed -n 1p)"
+            while [ "$attempt" -le "$max_attempts" ]; do
+              rm -rf "$out_dir"
+              mkdir -p "$out_dir"
+              : > apkeep.log
+
+              echo "=== apkeep attempt ${attempt}/${max_attempts} (dir=${out_dir}) ==="
+              local rc=0
+              # stdin を閉じる: 認証情報が読めなかった場合の対話プロンプトでハングさせない
+              tools/apkeep \
+                -a "$PACKAGE" \
+                -d google-play \
+                -i apkeep.ini \
+                --accept-tos \
+                -o "$opts" \
+                "$out_dir" < /dev/null 2>&1 | tee apkeep.log || rc=$?
+
+              if grep -qF "Downloading ${PACKAGE}" apkeep.log; then
+                SAW_DOWNLOADING=true
+              fi
+
+              if grep -qE "Could not log in to Google Play|Could not accept Google Play Terms of Service|Please read the ToS here|Either AAS token or AUTH token" apkeep.log; then
+                echo "::error::Google Play へのログインまたは利用規約の確認に失敗しました（AAS トークンの失効、メールアドレス誤り、ToS 未同意などを確認してください: docs/setup-aas-token.md）"
+                return 2
+              fi
+
+              [ "$rc" -eq 0 ] || echo "::warning::apkeep が exit ${rc} を返しました (attempt ${attempt}/${max_attempts})"
+
+              local apk_count=0
+              local corrupt=false
+              if grep -qF "${PACKAGE} downloaded successfully!" apkeep.log; then
+                while IFS= read -r -d '' apk_file; do
+                  apk_count=$((apk_count + 1))
+                  if [ ! -s "$apk_file" ] || ! unzip -tq "$apk_file" >/dev/null 2>&1; then
+                    echo "::warning::破損または不完全な APK を検出しました: ${apk_file}"
+                    corrupt=true
+                    break
+                  fi
+                done < <(find "$out_dir" -type f -name '*.apk' -print0)
+              fi
+
+              if [ "$apk_count" -gt 0 ] && [ "$corrupt" = "false" ]; then
+                return 0
+              fi
+
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                local wait_sec="${delays[$((attempt - 1))]:-60}"
+                echo "::warning::APK の取得に失敗しました (attempt ${attempt}/${max_attempts})。${wait_sec} 秒待機してクリーンリトライします..."
+                sleep "$wait_sec"
+              fi
+              attempt=$((attempt + 1))
+            done
+
+            return 1
+          }
+
+          dl_rc=0
+          run_apkeep_with_retry \
+            "out/check" \
+            "split_apk=0,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
+            3 || dl_rc=$?
+
+          if [ "$dl_rc" -eq 2 ]; then
+            exit 1
           fi
 
-          if [ -n "$check_apk" ]; then
-            echo "CHECK_APK=$check_apk" >> "$GITHUB_ENV"
-            echo "--- downloaded files ---"
-            find out/check -type f -printf '%10s  %p\n' | sort -k2
-            exit 0
+          if [ "$dl_rc" -eq 0 ]; then
+            check_apk=""
+            for cand in "out/check/$PACKAGE.apk" "out/check/$PACKAGE/$PACKAGE.apk"; do
+              if [ -f "$cand" ]; then
+                check_apk="$cand"
+                break
+              fi
+            done
+            if [ -z "$check_apk" ]; then
+              # sed -n 1p は head と違い入力を最後まで読むので SIGPIPE を起こさない
+              check_apk="$(find out/check -type f -name '*.apk' | sort | sed -n 1p)"
+            fi
+
+            if [ -n "$check_apk" ]; then
+              echo "CHECK_APK=$check_apk" >> "$GITHUB_ENV"
+              echo "--- downloaded files ---"
+              find out/check -type f -printf '%10s  %p\n' | sort -k2
+              exit 0
+            fi
           fi
 
           # base 単体を取得できない日は、従来どおりのフル取得に切り替えて処理を続ける。
           # 軽量化は効かないが、リリース自体は止めない。
-          echo "::warning::base APK のみの取得に失敗しました。分割 APK 一式の取得にフォールバックします。"
+          echo "::warning::base APK のみの取得に失敗しました。30 秒待機した上で分割 APK 一式の取得にフォールバックします。"
           rm -rf out/check
-          mkdir -p out/full
-          tools/apkeep \
-            -a "$PACKAGE" \
-            -d google-play \
-            -i apkeep.ini \
-            --accept-tos \
-            -o "split_apk=1,include_additional_files=1,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
-            out/full < /dev/null
+          sleep 30
 
-          if [ -f "out/full/$PACKAGE/$PACKAGE.apk" ]; then
+          dl_rc=0
+          run_apkeep_with_retry \
+            "out/full" \
+            "split_apk=1,include_additional_files=1,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
+            2 || dl_rc=$?
+
+          if [ "$dl_rc" -eq 2 ]; then
+            exit 1
+          fi
+
+          if [ "$dl_rc" -eq 0 ] && [ -f "out/full/$PACKAGE/$PACKAGE.apk" ]; then
             {
               echo "FULL_DOWNLOADED=true"
               echo "HAS_SPLITS=true"
@@ -246,7 +324,7 @@ jobs:
               echo "SPLIT_DIR=out/full/$PACKAGE"
               echo "CHECK_APK=out/full/$PACKAGE/$PACKAGE.apk"
             } >> "$GITHUB_ENV"
-          elif [ -f "out/full/$PACKAGE.apk" ]; then
+          elif [ "$dl_rc" -eq 0 ] && [ -f "out/full/$PACKAGE.apk" ]; then
             {
               echo "FULL_DOWNLOADED=true"
               echo "HAS_SPLITS=false"
@@ -254,7 +332,11 @@ jobs:
               echo "CHECK_APK=out/full/$PACKAGE.apk"
             } >> "$GITHUB_ENV"
           else
-            echo "::error::apkeep が APK を出力しませんでした（AAS トークンの失効、ToS 未同意などを確認してください）"
+            if [ "$SAW_DOWNLOADING" = "true" ]; then
+              echo "::error::Google Play 認証は成功しましたが、APK 配信サーバーからのダウンロードがリトライ後も失敗しました（Google Play CDN または GitHub Actions ランナーの一時的な通信障害の可能性があります。時間を置いて再実行してください）"
+            else
+              echo "::error::apkeep が APK を出力しませんでした（AAS トークンの失効、ToS 未同意などを確認してください: docs/setup-aas-token.md）"
+            fi
             ls -laR out || true
             exit 1
           fi
@@ -348,34 +430,95 @@ jobs:
           AAS_TOKEN: ${{ secrets.AAS_TOKEN }}
         run: |
           set -euo pipefail
-          trap 'rm -f apkeep.ini' EXIT
+          trap 'rm -f apkeep.ini apkeep.log' EXIT
           # 判定に使った base APK はもう使わないので、ランナーのディスクを空ける
           rm -rf out/check
-          mkdir -p out/full
           # secret 登録時に先頭へ BOM が混ざることがある（Windows PowerShell 経由）ので落とす
           bom=$'\xEF\xBB\xBF'
           ( umask 077; printf '[google]\nemail = %s\naas_token = %s\n' \
               "${GOOGLE_EMAIL#"$bom"}" "${AAS_TOKEN#"$bom"}" > apkeep.ini )
 
-          tools/apkeep \
-            -a "$PACKAGE" \
-            -d google-play \
-            -i apkeep.ini \
-            --accept-tos \
-            -o "split_apk=1,include_additional_files=1,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
-            out/full < /dev/null
+          # split_apk=1 では gpapi が 1 回目に out/full/<pkg>/ を作るため、内部リトライが
+          # DirectoryExists で即死する。毎回 out/full をクリーンにしてバックオフ付きで再試行する。
+          SAW_DOWNLOADING=false
+          dl_rc=1
+          delays=(15 30 60 60)
+          max_attempts=4
+          attempt=1
 
-          # apkeep は一部の失敗を "Skipping..." と出しつつ exit 0 で終えるため、
-          # 成果物の存在は必ず自前で検証する
-          if [ -f "out/full/$PACKAGE/$PACKAGE.apk" ]; then
+          while [ "$attempt" -le "$max_attempts" ]; do
+            rm -rf out/full
+            mkdir -p out/full
+            : > apkeep.log
+
+            echo "=== apkeep full download attempt ${attempt}/${max_attempts} ==="
+            rc=0
+            tools/apkeep \
+              -a "$PACKAGE" \
+              -d google-play \
+              -i apkeep.ini \
+              --accept-tos \
+              -o "split_apk=1,include_additional_files=1,device=${PLAY_DEVICE},locale=ja_JP,timezone=Asia/Tokyo" \
+              out/full < /dev/null 2>&1 | tee apkeep.log || rc=$?
+
+            if grep -qF "Downloading ${PACKAGE}" apkeep.log; then
+              SAW_DOWNLOADING=true
+            fi
+
+            if grep -qE "Could not log in to Google Play|Could not accept Google Play Terms of Service|Please read the ToS here|Either AAS token or AUTH token" apkeep.log; then
+              echo "::error::Google Play へのログインまたは利用規約の確認に失敗しました（AAS トークンの失効、メールアドレス誤り、ToS 未同意などを確認してください: docs/setup-aas-token.md）"
+              dl_rc=2
+              break
+            fi
+
+            [ "$rc" -eq 0 ] || echo "::warning::apkeep が exit ${rc} を返しました (attempt ${attempt}/${max_attempts})"
+
+            # apkeep は一部の失敗を "Skipping..." と出しつつ exit 0 で終えるため、
+            # 完了ログ・base APK の存在・全 APK の ZIP 整合性を自前で検証する
+            apk_count=0
+            corrupt=false
+            if grep -qF "${PACKAGE} downloaded successfully!" apkeep.log && \
+               { [ -f "out/full/$PACKAGE/$PACKAGE.apk" ] || [ -f "out/full/$PACKAGE.apk" ]; }; then
+              while IFS= read -r -d '' apk_file; do
+                apk_count=$((apk_count + 1))
+                if [ ! -s "$apk_file" ] || ! unzip -tq "$apk_file" >/dev/null 2>&1; then
+                  echo "::warning::破損または不完全な APK を検出しました: ${apk_file}"
+                  corrupt=true
+                  break
+                fi
+              done < <(find out/full -type f -name '*.apk' -print0)
+            fi
+
+            if [ "$apk_count" -gt 0 ] && [ "$corrupt" = "false" ]; then
+              dl_rc=0
+              break
+            fi
+
+            if [ "$attempt" -lt "$max_attempts" ]; then
+              wait_sec="${delays[$((attempt - 1))]:-60}"
+              echo "::warning::分割 APK 一式の取得に失敗しました (attempt ${attempt}/${max_attempts})。${wait_sec} 秒待機してクリーンリトライします..."
+              sleep "$wait_sec"
+            fi
+            attempt=$((attempt + 1))
+          done
+
+          if [ "$dl_rc" -eq 2 ]; then
+            exit 1
+          fi
+
+          if [ "$dl_rc" -eq 0 ] && [ -f "out/full/$PACKAGE/$PACKAGE.apk" ]; then
             echo "HAS_SPLITS=true" >> "$GITHUB_ENV"
             echo "BASE_APK=out/full/$PACKAGE/$PACKAGE.apk" >> "$GITHUB_ENV"
             echo "SPLIT_DIR=out/full/$PACKAGE" >> "$GITHUB_ENV"
-          elif [ -f "out/full/$PACKAGE.apk" ]; then
+          elif [ "$dl_rc" -eq 0 ] && [ -f "out/full/$PACKAGE.apk" ]; then
             echo "HAS_SPLITS=false" >> "$GITHUB_ENV"
             echo "BASE_APK=out/full/$PACKAGE.apk" >> "$GITHUB_ENV"
           else
-            echo "::error::apkeep が APK を出力しませんでした（AAS トークンの失効、ToS 未同意などを確認してください）"
+            if [ "$SAW_DOWNLOADING" = "true" ]; then
+              echo "::error::Google Play 認証は成功しましたが、分割 APK 一式のダウンロードがリトライ後も失敗しました（Google Play CDN または GitHub Actions ランナーの一時的な通信障害の可能性があります。時間を置いて再実行してください）"
+            else
+              echo "::error::apkeep が APK を出力しませんでした（AAS トークンの失効、ToS 未同意などを確認してください: docs/setup-aas-token.md）"
+            fi
             ls -laR out || true
             exit 1
           fi
@@ -667,7 +810,7 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 認証情報の後片付け（失敗時も必ず実行）
+      # 認証情報・一時ログの後片付け（失敗時も必ず実行）
       - name: Cleanup credentials
         if: always()
-        run: rm -f apkeep.ini keystore.jks sign.log
+        run: rm -f apkeep.ini apkeep.log keystore.jks sign.log
