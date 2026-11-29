@@ -15,7 +15,7 @@
 [CmdletBinding()]
 param(
     [string]$Repo = 'Fuku856/LINE_apk',
-    [string]$ApkeepVersion = '1.0.0'
+    [string]$ApkeepVersion = '1.1.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -175,12 +175,17 @@ Write-Step 'AAS トークンに交換します'
 
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-$exchangeOut = & $apkeep -e $email --oauth-token $oauth
+# apkeep 1.1.0 以降は 'AAS Token:' が stderr、トークン本体が stdout に出るため 2>&1 で統合する。
+# PowerShell 5.1 で ErrorRecord が整形出力に化けないよう、各行を文字列化してから結合する。
+$exchangeOut = & $apkeep -e $email --oauth-token $oauth 2>&1
 $ErrorActionPreference = $prevEap
 $oauth = $null
 
-$outText = ($exchangeOut | Out-String)
+$outText = (($exchangeOut | ForEach-Object { "$_" }) -join "`n")
 $match = [regex]::Match($outText, 'AAS Token:\s*(\S+)')
+if (-not $match.Success) {
+    $match = [regex]::Match($outText, '(?m)^(aas_\S+)\s*$')
+}
 
 if (-not $match.Success) {
     Write-Bad '交換に失敗しました。apkeep の出力:'
